@@ -1,0 +1,68 @@
+name: proof
+on:
+  push:
+    branches: [proof-http3-cert-expiry]
+permissions:
+  contents: read
+env:
+  # The image and the flags of upstream's "linux-unit (swift:6.4-noble, debug)" job.
+  IMAGE: swift:6.4-noble
+  FLAGS: -c debug --enable-all-traits --explicit-target-dependency-import-check error -Xswiftc -require-explicit-sendable
+  FILTER: ServerTLSTests|ProofClockTests
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        certs: [present, replaced]
+        at: [now, "2027-09-15 12:00:00", "2027-09-17 12:00:00", "2040-01-01 12:00:00"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: use the replacement certificates
+        if: matrix.certs == 'replaced'
+        run: cp proof/http3-cacert.pem proof/http3.crt Tests/VaporTests/Utilities/
+      - name: certificates under test
+        run: |
+          for f in http3-cacert.pem http3.crt; do
+            sha256sum Tests/VaporTests/Utilities/$f
+            openssl x509 -in Tests/VaporTests/Utilities/$f -noout -subject -enddate
+          done
+      - name: build (clock untouched)
+        run: docker run --rm -v "$PWD":/w -w /w "$IMAGE" swift build --build-tests $FLAGS
+      - name: libfaketime, affected suite
+        if: matrix.at != 'now'
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD":/w -w /w -e AT="${{ matrix.at }}" -e FLAGS -e FILTER "$IMAGE" bash -c '
+            apt-get update -yq >/dev/null && apt-get install -yq faketime >/dev/null
+            export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 FAKETIME="@$AT" DONT_FAKE_MONOTONIC=1
+            echo "container clock under libfaketime: $(date -u)"
+            timeout 600 swift test --skip-build $FLAGS --filter "$FILTER"
+            echo "FAKETIME-RESULT exit=$?"
+          '
+      - name: runner clock, affected suite then whole suite
+        run: |
+          set -u
+          run() { docker run --rm -v "$PWD":/w -w /w -e FLAGS -e FILTER "$IMAGE" bash -c "$1"; }
+          if [ "${{ matrix.at }}" != now ]; then
+            t0=$(date +%s); u0=$(cut -d. -f1 /proc/uptime)
+            restore() {
+              sudo date -u -s "@$(( t0 + $(cut -d. -f1 /proc/uptime) - u0 ))" >/dev/null
+              sudo timedatectl set-ntp true || true
+              echo "runner clock restored: $(date -u)"
+            }
+            trap restore EXIT
+            sudo timedatectl set-ntp false || true
+            sudo systemctl stop chrony chronyd systemd-timesyncd 2>/dev/null || true
+            sudo date -u -s "${{ matrix.at }}"
+          fi
+          echo "runner clock: $(date -u)"
+          set +e
+          run 'echo "container clock: $(date -u)"; swift test --skip-build $FLAGS --filter "$FILTER"'; a=$?
+          echo "runner clock after the affected suite: $(date -u)"
+          run 'echo "container clock: $(date -u)"; swift test --skip-build $FLAGS'; b=$?
+          echo "runner clock after the whole suite: $(date -u)"
+          echo "RESULT certs=${{ matrix.certs }} at=${{ matrix.at }} affected_suite_exit=$a whole_suite_exit=$b"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
